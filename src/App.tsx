@@ -24,6 +24,8 @@ export default function App() {
   const [step, setStep] = useState(0);
   const [symbol, setSymbol] = useState('');
   const [tickerInput, setTickerInput] = useState('AAPL');
+  const [dataProvider, setDataProvider] = useState(() => sessionStorage.getItem('signalscope-provider') || 'proxy');
+  const [stockApiKey, setStockApiKey] = useState(() => sessionStorage.getItem('signalscope-stock-key') || '');
   const [customUrl, setCustomUrl] = useState('');
   const [table, setTable] = useState<RawTable | null>(null);
   const [map, setMap] = useState<ColumnMap>({ date:'', open:'', high:'', low:'', close:'', volume:'' });
@@ -147,18 +149,48 @@ export default function App() {
   async function fetchTicker() {
     setError(''); const sym = tickerInput.trim().toUpperCase();
     if (!sym) { setError('Enter a ticker first, for example AAPL.'); return; }
-    const url = `https://stooq.com/q/d/l/?s=${encodeURIComponent(stooqSymbol(sym))}&i=d`;
-    setStatus(`Fetching delayed daily history for ${sym} from Stooq...`);
+    sessionStorage.setItem('signalscope-provider', dataProvider);
+    if (stockApiKey.trim()) sessionStorage.setItem('signalscope-stock-key', stockApiKey.trim());
+    setStatus(`Fetching delayed daily history for ${sym}...`);
     try {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Stooq returned HTTP ${res.status}.`);
-      const text = await res.text();
-      if (!/date/i.test(text.slice(0, 200))) throw new Error('Stooq did not return CSV history for that symbol. Check the ticker (US stocks like AAPL, MSFT; index like ^GSPC) or upload a file.');
-      acceptTable(parseDelimited(text, `Stooq ${sym}`), sym,
-        `Stooq delayed daily data for ${sym}, fetched ${new Date().toLocaleString()} - not a live market feed`);
+      let text = ''; let sourceLabel = '';
+      if (dataProvider === 'alphavantage' || dataProvider === 'twelvedata') {
+        const key = stockApiKey.trim();
+        if (!key) throw new Error('Paste your free API key first, or choose the no-key proxy provider.');
+        if (dataProvider === 'alphavantage') {
+          const url = `https://www.alphavantage.co/query?function=TIME_SERIES_DAILY&symbol=${encodeURIComponent(sym)}&outputsize=full&datatype=csv&apikey=${encodeURIComponent(key)}`;
+          const res = await fetch(url);
+          if (!res.ok) throw new Error(`Alpha Vantage returned HTTP ${res.status}.`);
+          text = await res.text();
+          if (!/timestamp/i.test(text.slice(0, 200))) throw new Error('Alpha Vantage did not return history - check the ticker, key, or free-plan daily limit (25 requests/day).');
+          sourceLabel = 'Alpha Vantage free API';
+        } else {
+          const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(sym)}&interval=1day&outputsize=5000&format=CSV&apikey=${encodeURIComponent(key)}`;
+          const res = await fetch(url);
+          if (!res.ok) throw new Error(`Twelve Data returned HTTP ${res.status}.`);
+          text = await res.text();
+          if (!/datetime/i.test(text.slice(0, 200))) throw new Error('Twelve Data did not return history - check the ticker, key, or free-plan limit.');
+          sourceLabel = 'Twelve Data free API';
+        }
+      } else {
+        // No-key route: our own serverless proxy fetches Stooq/Yahoo server-side,
+        // because browsers are CORS-blocked from calling them directly.
+        const res = await fetch(`/api/quote?symbol=${encodeURIComponent(sym)}`);
+        const body = await res.text();
+        if (!res.ok) {
+          let msg = body;
+          try { msg = JSON.parse(body).error || body; } catch { /* keep raw */ }
+          throw new Error(msg || `Proxy returned HTTP ${res.status}. If running locally without the API function, deploy to Vercel/Cloudflare or use a free API key provider.`);
+        }
+        text = body;
+        sourceLabel = res.headers.get('X-Data-Source') || 'Delayed daily data via proxy';
+      }
+      if (!/date|timestamp|datetime/i.test(text.slice(0, 300))) throw new Error('Provider did not return CSV history for that symbol. Check the ticker or upload a file.');
+      acceptTable(parseDelimited(text, `${sourceLabel} ${sym}`), sym,
+        `${sourceLabel} for ${sym}, fetched ${new Date().toLocaleString()} - delayed daily data, not a live market feed`);
     } catch (e) {
       setStatus('');
-      setError(`Ticker fetch failed (${e instanceof Error ? e.message : e}). This can be a CORS or network block in the browser. No prices were invented - please upload OHLCV CSV/TXT/XLSX/JSON instead.`);
+      setError(`Ticker fetch failed (${e instanceof Error ? e.message : e}). No prices were invented - try a free API key provider above, or upload OHLCV CSV/TXT/XLSX/JSON instead.`);
     }
   }
   async function fetchCustomUrl() {
@@ -299,7 +331,18 @@ export default function App() {
                   onKeyDown={e => e.key === 'Enter' && fetchTicker()} placeholder="AAPL, MSFT, NVDA, ^GSPC" /></div>
               <button className="btn-primary self-end" onClick={fetchTicker}>Fetch daily history</button>
             </div>
-            <p className="hint mt-2">Source: Stooq delayed daily CSV. If the browser blocks the request, upload a file instead - prices are never invented.</p>
+            <div className="mt-4 grid gap-3 sm:grid-cols-2">
+              <div><label className="label">Data provider</label>
+                <select className="input" value={dataProvider} onChange={e => setDataProvider(e.target.value)}>
+                  <option value="proxy">Free proxy - no API key (Stooq/Yahoo delayed daily)</option>
+                  <option value="alphavantage">Alpha Vantage - free API key</option>
+                  <option value="twelvedata">Twelve Data - free API key</option>
+                </select></div>
+              <div><label className="label">Free API key (only for Alpha Vantage / Twelve Data)</label>
+                <input className="input" type="password" value={stockApiKey} onChange={e => setStockApiKey(e.target.value)}
+                  placeholder="Paste your free API key" autoComplete="off" /></div>
+            </div>
+            <p className="hint mt-2">No key? Keep the free proxy selected - it fetches delayed daily data server-side so the browser CORS block does not apply (works on the deployed Vercel/Cloudflare site). Want your own key? Get a free one from <a className="underline" href="https://www.alphavantage.co/support/#api-key" target="_blank" rel="noreferrer">Alpha Vantage</a> (25 requests/day free) or <a className="underline" href="https://twelvedata.com/pricing" target="_blank" rel="noreferrer">Twelve Data</a> (800 requests/day free), paste it above and select that provider. Your key stays in this browser session only and is never uploaded or exported. Prices are never invented.</p>
             <div className="mt-4 grid gap-3 sm:grid-cols-[1fr_auto]">
               <div><label className="label">Custom CSV URL</label>
                 <input className="input" value={customUrl} onChange={e => setCustomUrl(e.target.value)} placeholder="https://example.com/history.csv" /></div>
